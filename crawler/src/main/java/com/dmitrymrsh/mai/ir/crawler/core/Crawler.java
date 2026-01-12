@@ -1,32 +1,31 @@
-package com.dmitrymrsh.mai.ir.crawler;
+package com.dmitrymrsh.mai.ir.crawler.core;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Objects;
 import java.util.List;
-import java.util.Locale;
-import java.util.Scanner;
+import java.util.Objects;
+import java.util.Collections;
+import java.util.Set;
+import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.ArrayList;
-import java.util.Base64;
+import java.util.Scanner;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import com.dmitrymrsh.mai.ir.crawler.config.Config;
 import com.dmitrymrsh.mai.ir.crawler.config.SiteConfig;
 import com.dmitrymrsh.mai.ir.crawler.util.CrawlerUtil;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
@@ -37,11 +36,15 @@ import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Updates;
 import org.bson.Document;
 import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.select.Elements;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
+
+import static com.dmitrymrsh.mai.ir.crawler.util.CrawlerUtil.WIKIPEDIA;
 
 public class Crawler {
 
@@ -49,7 +52,6 @@ public class Crawler {
     private final MongoCollection<Document> docsCollection;
     private final MongoCollection<Document> queueCollection;
     private final HttpClient httpClient;
-    private final ObjectMapper objectMapper;
     private final Logger logger;
 
     public Crawler(MongoDatabase database, Config config) {
@@ -57,7 +59,6 @@ public class Crawler {
         this.docsCollection = database.getCollection(config.db().docsCollection());
         this.queueCollection = database.getCollection(config.db().queueCollection());
         this.httpClient = httpClient();
-        this.objectMapper = new ObjectMapper();
         this.logger = LoggerFactory.getLogger(Crawler.class);
     }
 
@@ -70,16 +71,15 @@ public class Crawler {
 
         for (SiteConfig site : config.sites()) {
             try {
-                final String sitemap = discoverFirstSitemap(site.url());
+                List<String> urls;
 
-                if (Objects.isNull(sitemap)) {
-                    logger.warn("No sitemap found for {}", site.url());
-                    continue;
+                if (WIKIPEDIA.equalsIgnoreCase(site.name())) {
+                    urls = collectWikiArticleUrls(site.url(), site.urlsToCraw());
+                } else {
+                    urls = parseSitemap(discoverFirstSitemap(site.url()), site.urlsToCraw());
                 }
 
-                logger.info("Using sitemap {} for {}", sitemap, site.url());
-
-                List<String> urls = parseSitemap(sitemap, (int) config.logic().maxDocsPerSite());
+                logger.info("Found {} urls", urls.size());
 
                 enqueueUrls(urls, site.name());
 
@@ -98,10 +98,6 @@ public class Crawler {
                 break;
             }
 
-            long delay = Objects.nonNull(config.logic())
-                ? config.logic().delayMs()
-                : 500;
-
             String url = task.getString("url");
             String source = task.getString("source");
 
@@ -113,7 +109,7 @@ public class Crawler {
             }
 
             try {
-                TimeUnit.MILLISECONDS.sleep(delay);
+                TimeUnit.MILLISECONDS.sleep(config.logic().delayMs());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -121,8 +117,6 @@ public class Crawler {
     }
 
     // endregion
-
-    // region - helper methods
 
     private HttpClient httpClient() {
         CookieManager cookieManager = new CookieManager();
@@ -158,14 +152,8 @@ public class Crawler {
         logger.info("Reset stuck in_progress items: {}", res.getModifiedCount());
     }
 
-    private void enqueueUrls(final List<String> urls, String source) {
-        int added = 0;
-
+    private void enqueueUrls(List<String> urls, String source) {
         for (String url : urls) {
-            if (added >= config.logic().maxDocsPerSite()) {
-                break;
-            }
-
             String norm = CrawlerUtil.normalizeUrl(url);
             Document document = new Document("url", norm)
                 .append("source", source)
@@ -175,13 +163,131 @@ public class Crawler {
 
             try {
                 queueCollection.insertOne(document);
-                added++;
             } catch (MongoWriteException ex) {
                 logger.error(ex.getMessage());
             }
         }
 
-        logger.info("Enqueued {} URLs for {}", added, source);
+        logger.info("Enqueued {} URLs for {}", urls.size(), source);
+    }
+
+    private void requeueOldDocs() {
+        long revisitCutoff = Instant.now().getEpochSecond() - config.logic().resistIntervalSeconds();
+
+        FindIterable<Document> oldDocs = docsCollection.find(Filters.lt("crawledAt", revisitCutoff))
+            .limit(1000);
+        int enqueued = 0;
+
+        for (Document document : oldDocs) {
+            String url = document.getString("url");
+            String source = document.getString("source");
+            Document existing = queueCollection.find(Filters.eq("url", url)).first();
+
+            if (Objects.nonNull(existing)) {
+                Document q = new Document("url", url)
+                    .append("source", source)
+                    .append("status", "pending")
+                    .append("createdAt", Instant.now().getEpochSecond())
+                    .append("statusUpdatedAt", Instant.now().getEpochSecond());
+
+                try {
+                    queueCollection.insertOne(q);
+                    enqueued++;
+                } catch (MongoWriteException ex) {
+                    // do nothing
+                }
+            }
+        }
+
+        if (enqueued > 0) {
+            logger.info("Re-enqueued {} old docs for revisit", enqueued);
+        }
+    }
+
+    private List<String> collectWikiArticleUrls(String categoryUrl, int limit) throws IOException {
+        if (limit <= 0) {
+            return Collections.emptyList();
+        }
+
+        Set<String> collected = new LinkedHashSet<>();
+        Set<String> visited = new HashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(categoryUrl);
+
+        while (!queue.isEmpty()) {
+            String currentUrl = queue.poll();
+
+            if (currentUrl == null) {
+                continue;
+            }
+
+            if (!visited.add(currentUrl)) {
+                continue;
+            }
+
+            org.jsoup.nodes.Document doc;
+            try {
+
+                HttpRequest request = httpRequest(URI.create(currentUrl)).build();
+                HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                byte[] body = response.body();
+                String charset = CrawlerUtil.detectCharset(response, body);
+                String bodyStr = new String(body, charset);
+                doc = Jsoup.parse(bodyStr);
+
+            } catch (Exception ex) {
+                logger.error("Error crawling: {}", ex.getMessage());
+                continue;
+            }
+
+            Elements pageAnchors = doc.select("#mw-pages a[href^='/wiki/']");
+            for (Element a : pageAnchors) {
+                if (collected.size() >= limit) {
+                    break;
+                }
+
+                String href = a.attr("href");
+
+                String abs = makeAbsoluteWikiArticleUrl(href);
+
+                collected.add(abs);
+            }
+
+            if (collected.size() >= limit) {
+                break;
+            }
+
+            Elements subcatAnchors = doc.select("#mw-subcategories a[href^='/wiki/Category:']");
+            for (Element s : subcatAnchors) {
+                String href = s.attr("href");
+
+                if (href.isEmpty()) {
+                    continue;
+                }
+
+                String abs = makeAbsoluteWikiArticleUrl(href);
+
+                if (!visited.contains(abs)) {
+                    queue.add(abs);
+                }
+            }
+        }
+
+        return new ArrayList<>(collected);
+    }
+
+    private static String makeAbsoluteWikiArticleUrl(String href) {
+        String wikiBase = "https://en.wikipedia.org";
+
+        if (href.startsWith("http://") || href.startsWith("https://")) {
+            return href;
+        }
+
+        if (href.startsWith("/")) {
+            return wikiBase + href;
+        }
+
+        return wikiBase + "/" + href;
     }
 
     private String discoverFirstSitemap(final String siteUrl) throws Exception {
@@ -277,51 +383,6 @@ public class Crawler {
         return urls;
     }
 
-    private void requeueOldDocs() {
-        long revisitCutoff = Instant.now().getEpochSecond() - config.logic().resistIntervalSeconds();
-
-        FindIterable<Document> oldDocs = docsCollection.find(Filters.lt("crawledAt", revisitCutoff))
-            .limit(1000);
-        int enqueued = 0;
-
-        for (Document document : oldDocs) {
-            String url = document.getString("url");
-            String source = document.getString("source");
-            Document existing = queueCollection.find(Filters.eq("url", url)).first();
-
-            if (Objects.nonNull(existing)) {
-                Document q = new Document("url", url)
-                    .append("source", source)
-                    .append("status", "pending")
-                    .append("createdAt", Instant.now().getEpochSecond())
-                    .append("statusUpdatedAt", Instant.now().getEpochSecond());
-
-                try {
-                    queueCollection.insertOne(q);
-                    enqueued++;
-                } catch (MongoWriteException ex) {
-                    // do nothing
-                }
-            }
-        }
-
-        if (enqueued > 0) {
-            logger.info("Re-enqueued {} old docs for revisit", enqueued);
-        }
-    }
-
-    private Document fetchNextPendingTask() {
-        Document query = new Document("status", "pending");
-        Document update = new Document("$set",
-            new Document("status", "in_progress")
-                .append("statusUpdatedAt", Instant.now().getEpochSecond())
-                .append("lastAttemptAt", Instant.now().getEpochSecond())
-        );
-        FindOneAndUpdateOptions opt = new FindOneAndUpdateOptions()
-            .returnDocument(ReturnDocument.AFTER);
-        return queueCollection.findOneAndUpdate(query, update, opt);
-    }
-
     private void processUrl(final String url, final String source) throws Exception {
         Document existingDoc = docsCollection.find(Filters.eq("url", url)).first();
 
@@ -346,10 +407,10 @@ public class Crawler {
         }
 
         byte[] body = resp.body();
-        String charset = detectCharset(resp, body);
+        String charset = CrawlerUtil.detectCharset(resp, body);
         String bodyStr = new String(body, charset);
 
-        String contentHash = sha256Base64(body);
+        String contentHash = CrawlerUtil.sha256Base64(body);
 
         boolean changed = true;
         if (existingDoc != null) {
@@ -378,32 +439,23 @@ public class Crawler {
                 Updates.set("crawledAt", Instant.now().getEpochSecond()));
             logger.info("Unchanged {}", url);
         }
+
         markTaskDone(url);
     }
 
-    private static String detectCharset(HttpResponse<byte[]> response, byte[] body) {
-        var contentType = response.headers().firstValue("Content-Type").orElse(null);
+    private Document fetchNextPendingTask() {
+        Document query = new Document("status", "pending");
 
-        if (contentType != null) {
-            Matcher m = Pattern.compile("charset=([^\"]+)", Pattern.CASE_INSENSITIVE).matcher(contentType);
+        Document value = new Document("status", "in_progress")
+            .append("statusUpdatedAt", Instant.now().getEpochSecond())
+            .append("lastAttemptAt", Instant.now().getEpochSecond());
 
-            if (m.find()) {
-                return m.group(1).trim();
-            }
-        }
+        Document update = new Document("$set", value);
 
-        String snippet = new String(body, 0, Math.min(body.length, 8192), StandardCharsets.ISO_8859_1);
-        Matcher m = Pattern.compile("<meta[^>]*charset=\\s*['\"]?([^'\";>]+)", Pattern.CASE_INSENSITIVE)
-            .matcher(snippet);
-        if (m.find()) return m.group(1).trim();
+        FindOneAndUpdateOptions opt = new FindOneAndUpdateOptions()
+            .returnDocument(ReturnDocument.AFTER);
 
-        return StandardCharsets.UTF_8.name();
-    }
-
-    private static String sha256Base64(byte[] data) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] h = md.digest(data);
-        return Base64.getEncoder().encodeToString(h);
+        return queueCollection.findOneAndUpdate(query, update, opt);
     }
 
     private void markTaskDone(String url) {

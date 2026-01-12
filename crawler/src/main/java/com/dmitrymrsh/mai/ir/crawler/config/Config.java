@@ -1,4 +1,4 @@
-package com.dmitrymrsh.mai.ir.crawler;
+package com.dmitrymrsh.mai.ir.crawler.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
@@ -12,7 +12,8 @@ import java.util.List;
 public record Config(
     DbConfig db,
     LogicConfig logic,
-    List<String> sites
+    HttpConfig http,
+    List<SiteConfig> sites
 ) {
 
     public static Config of(Path p) throws IOException {

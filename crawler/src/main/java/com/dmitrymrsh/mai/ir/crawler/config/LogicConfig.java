@@ -1,12 +1,8 @@
-package com.dmitrymrsh.mai.ir.crawler;
+package com.dmitrymrsh.mai.ir.crawler.config;
 
 public record LogicConfig(
     long delayMs,
     long resistIntervalSeconds,
-    long maxDocsPerSite,
-    long stuckTimeoutSeconds,
-    String userAgent,
-    String accept,
-    String acceptLanguage
+    long stuckTimeoutSeconds
 ) {
 }

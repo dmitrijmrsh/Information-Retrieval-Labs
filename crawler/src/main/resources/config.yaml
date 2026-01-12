@@ -1,0 +1,23 @@
+db:
+  uri: "mongodb://mongo:27017"
+  name: "crawler_db"
+  docsCollection: "docs"
+  queueCollection: "queue"
+
+logic:
+  delayMs: 500
+  resistIntervalSeconds: 604800
+  stuckTimeoutSeconds: 3600
+
+http:
+  userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+  accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+  acceptLanguage: "en-US,en;q=0.5"
+
+sites:
+  - url: "https://www.investopedia.com"
+    name: "investopedia"
+    urlsToCraw: 15000
+  - url: "https://en.wikipedia.org/wiki/Category:Finance"
+    name: "wikipedia"
+    urlsToCraw: 20000
